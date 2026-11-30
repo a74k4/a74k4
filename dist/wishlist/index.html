@@ -7,7 +7,6 @@
   <title>Вишлист — A74K4</title>
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="wishlist.css">
-  <script defer src="gifts.js"></script>
   <script defer src="wishlist.js"></script>
 </head>
 <body>
@@ -21,6 +20,7 @@
       <h1>Вишлист</h1>
       <span id="count"></span>
     </div>
+    <p id="wishlist-status" role="status"></p>
     <nav id="gifts" class="gift-grid" aria-label="Подарки">
       <div class="text-gifts"></div>
     </nav>
@@ -29,6 +29,7 @@
         <img class="media" alt="" decoding="async">
         <span class="category"></span>
         <h2 class="gift-name"></h2>
+        <p class="gift-price"></p>
       </a>
     </template>
     <noscript>Для просмотра подарков включите JavaScript.</noscript>

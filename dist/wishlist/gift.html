@@ -5,20 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#080808">
   <title>Подарок — Вишлист A74K4</title>
-  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="wishlist.css">
-  <script defer src="wishlist.js"></script>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/wishlist/wishlist.css">
+  <script defer src="/wishlist/wishlist.js"></script>
 </head>
 <body>
   <header class="site-header">
     <div class="header-inner">
-      <a class="brand" href="../index.html"><img src="../favicon.svg" alt="">A74K4</a>
-      <a href="index.html">Все подарки</a>
+      <a class="brand" href="/"><img src="/favicon.svg" alt="">A74K4</a>
+      <a href="../">Все подарки</a>
     </div>
   </header>
   <main class="container detail">
     <p id="wishlist-status" role="status"></p>
     <div id="gift"></div>
+    <script type="application/json" id="gift-data">{{.}}</script>
     <template id="detail-template">
       <article class="gift-detail">
         <img class="media" alt="" decoding="async">
@@ -35,7 +36,7 @@
     <template id="missing-template">
       <div class="missing">
         <h1>Подарок не найден</h1>
-        <a class="action" href="index.html">Вернуться в вишлист</a>
+        <a class="action" href="../">Вернуться в вишлист</a>
       </div>
     </template>
     <noscript>Для просмотра подарка включите JavaScript.</noscript>

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"image/jpeg"
 	"io"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -41,7 +43,8 @@ const (
 
 type telegramDialog struct {
 	*wishlist
-	adminID  int64
+	chatID   int64
+	userID   int64
 	step     giftStep
 	promptID int
 	gift     gift
@@ -55,27 +58,64 @@ func (w *wishlist) telegram(token, admin string) (*bot.Bot, error) {
 	if strings.TrimSpace(token) == "" || err != nil || adminID <= 0 {
 		return nil, errors.New("set TELEGRAM_BOT_TOKEN and a positive TELEGRAM_ADMIN_ID together")
 	}
-	dialog := &telegramDialog{wishlist: w, adminID: adminID}
+	var boundID int64
+	err = w.db.QueryRow(`UPDATE users SET telegram_id = ? WHERE id = ?
+		AND (telegram_id IS NULL OR telegram_id = ?) RETURNING id`, adminID, ownerID, adminID).Scan(&boundID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("TELEGRAM_ADMIN_ID differs from the original wishlist owner")
+	}
+	if err != nil {
+		return nil, err
+	}
 	return bot.New(token,
 		bot.WithSkipGetMe(), // Keep the public site available during Telegram outages.
 		bot.WithAllowedUpdates(bot.AllowedUpdates{"message", "callback_query"}),
 		bot.WithWorkers(1), bot.WithNotAsyncHandlers(),
 		bot.WithErrorsHandler(func(err error) { log.Printf("telegram: %s", strings.ReplaceAll(err.Error(), token, "[redacted]")) }),
-		bot.WithDefaultHandler(dialog.update),
+		bot.WithDefaultHandler(w.telegramHandler()),
 	)
 }
 
-func (d *telegramDialog) update(ctx context.Context, b *bot.Bot, update *models.Update) {
-	if q := update.CallbackQuery; q != nil {
-		d.callback(ctx, b, q)
-	}
-	if msg := update.Message; msg != nil && msg.From != nil && msg.From.ID == d.adminID && d.privateChat(msg.Chat) {
-		d.message(ctx, b, msg)
+func (w *wishlist) telegramHandler() bot.HandlerFunc {
+	// The bot processes updates serially; only unfinished dialogs need to stay in memory.
+	dialogs := make(map[int64]*telegramDialog)
+	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
+		msg, q := update.Message, update.CallbackQuery
+		var user *models.User
+		if q != nil {
+			user = &q.From
+		} else if msg != nil {
+			user = msg.From
+		}
+		if user == nil || user.IsBot || user.ID <= 0 {
+			return
+		}
+		d := dialogs[user.ID]
+		if d == nil {
+			d = &telegramDialog{wishlist: w, chatID: user.ID}
+		}
+		if q != nil {
+			d.callback(ctx, b, q)
+		} else if d.privateChat(msg.Chat) {
+			id, slug, err := w.rememberUser(ctx, user.ID, user.Username, user.FirstName, user.LastName)
+			if err != nil {
+				log.Printf("remember telegram user: %v", err)
+				d.send(ctx, b, "Не удалось открыть вишлист. Попробуй ещё раз.")
+				return
+			}
+			d.userID = id
+			d.message(ctx, b, msg, slug)
+		}
+		if d.step == idle {
+			delete(dialogs, user.ID)
+		} else {
+			dialogs[user.ID] = d
+		}
 	}
 }
 
 func (d *telegramDialog) privateChat(chat models.Chat) bool {
-	return chat.ID == d.adminID && chat.Type == models.ChatTypePrivate
+	return chat.ID == d.chatID && chat.Type == models.ChatTypePrivate
 }
 
 func (d *telegramDialog) reset(step giftStep) {
@@ -87,10 +127,12 @@ func telegramError(b *bot.Bot, err error) {
 }
 
 func (d *telegramDialog) send(ctx context.Context, b *bot.Bot, text string, rows ...[]models.InlineKeyboardButton) int {
-	params := &bot.SendMessageParams{
-		ChatID: d.adminID, Text: text,
-		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: bot.True()},
-	}
+	return d.sendMessage(ctx, b, &bot.SendMessageParams{Text: text}, rows...)
+}
+
+func (d *telegramDialog) sendMessage(ctx context.Context, b *bot.Bot, params *bot.SendMessageParams, rows ...[]models.InlineKeyboardButton) int {
+	params.ChatID = d.chatID
+	params.LinkPreviewOptions = &models.LinkPreviewOptions{IsDisabled: bot.True()}
 	if len(rows) != 0 {
 		params.ReplyMarkup = models.InlineKeyboardMarkup{InlineKeyboard: rows}
 	}
@@ -106,11 +148,18 @@ func button(text, data string) models.InlineKeyboardButton {
 	return models.InlineKeyboardButton{Text: text, CallbackData: data}
 }
 
-func (d *telegramDialog) message(ctx context.Context, b *bot.Bot, msg *models.Message) {
+func (d *telegramDialog) message(ctx context.Context, b *bot.Bot, msg *models.Message, slug string) {
 	value := strings.TrimSpace(msg.Text)
 	switch value {
 	case "/start", "/help":
-		d.send(ctx, b, "/add — добавить подарок\n/edit — изменить или удалить подарок\n/list — посмотреть список\n/cancel — остановить текущий диалог")
+		d.send(ctx, b, "/add — добавить подарок\n/edit — изменить или удалить подарок\n/list — посмотреть список\n/link — получить публичную ссылку на свой вишлист\n/cancel — остановить текущий диалог")
+		return
+	case "/link":
+		link := "https://a74k4.ru/wishlist"
+		if d.userID != ownerID {
+			link += "/" + slug
+		}
+		d.send(ctx, b, link)
 		return
 	case "/cancel":
 		d.reset(idle)
@@ -171,7 +220,7 @@ func (d *telegramDialog) message(ctx context.Context, b *bot.Bot, msg *models.Me
 }
 
 func (d *telegramDialog) list(ctx context.Context, b *bot.Bot) {
-	gifts, err := d.gifts(ctx, 0)
+	gifts, err := d.gifts(ctx, d.userID, 0)
 	if err != nil {
 		log.Printf("list gifts: %v", err)
 		d.send(ctx, b, "Не удалось загрузить список. Попробуй ещё раз.")
@@ -194,7 +243,7 @@ func (d *telegramDialog) list(ctx context.Context, b *bot.Bot) {
 }
 
 func (d *telegramDialog) picker(ctx context.Context, b *bot.Bot, page int) {
-	gifts, err := d.gifts(ctx, 0)
+	gifts, err := d.gifts(ctx, d.userID, 0)
 	if err != nil {
 		log.Printf("list gifts: %v", err)
 		d.send(ctx, b, "Не удалось загрузить список. Попробуй ещё раз.")
@@ -213,8 +262,8 @@ func (d *telegramDialog) picker(ctx context.Context, b *bot.Bot, page int) {
 	}
 	var rows [][]models.InlineKeyboardButton
 	for _, g := range gifts[page*pageSize : min((page+1)*pageSize, len(gifts))] {
-		label := fmt.Sprintf("%s · %d", shorten(g.Name, 48), g.ID)
-		rows = append(rows, []models.InlineKeyboardButton{button(label, "pick:"+strconv.FormatInt(g.ID, 10))})
+		label := shorten(g.Category, 16) + " · " + shorten(g.Name, 48)
+		rows = append(rows, []models.InlineKeyboardButton{button(label, "pick:"+strconv.FormatInt(g.Number, 10))})
 	}
 	var navigation []models.InlineKeyboardButton
 	if page > 0 {
@@ -232,7 +281,7 @@ func (d *telegramDialog) picker(ctx context.Context, b *bot.Bot, page int) {
 		return
 	}
 	_, err = b.EditMessageText(ctx, &bot.EditMessageTextParams{
-		ChatID: d.adminID, MessageID: d.promptID, Text: text,
+		ChatID: d.chatID, MessageID: d.promptID, Text: text,
 		ReplyMarkup: models.InlineKeyboardMarkup{InlineKeyboard: rows},
 	})
 	if err != nil {
@@ -241,9 +290,6 @@ func (d *telegramDialog) picker(ctx context.Context, b *bot.Bot, page int) {
 }
 
 func (d *telegramDialog) callback(ctx context.Context, b *bot.Bot, q *models.CallbackQuery) {
-	if q.From.ID != d.adminID {
-		return
-	}
 	msg := q.Message.Message
 	active := msg != nil && d.privateChat(msg.Chat) && d.promptID != 0 && msg.ID == d.promptID
 	answer := &bot.AnswerCallbackQueryParams{CallbackQueryID: q.ID}
@@ -275,7 +321,7 @@ func (d *telegramDialog) callback(ctx context.Context, b *bot.Bot, q *models.Cal
 		d.promptID = d.send(ctx, b, fmt.Sprintf("Удалить «%s» из вишлиста?", d.gift.Name),
 			[]models.InlineKeyboardButton{button("Да, удалить", "confirm"), button("Отмена", "cancel")})
 	case d.step == confirmDelete && action == "confirm":
-		photo, err := d.deleteGift(ctx, d.gift.ID)
+		photo, err := d.deleteGift(ctx, d.userID, d.gift.ID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			log.Printf("delete gift: %v", err)
 			d.send(ctx, b, "Не удалось удалить подарок. Попробуй ещё раз.")
@@ -311,11 +357,11 @@ func (d *telegramDialog) callback(ctx context.Context, b *bot.Bot, q *models.Cal
 }
 
 func (d *telegramDialog) selectGift(ctx context.Context, b *bot.Bot, arg string) {
-	id, err := strconv.ParseInt(arg, 10, 64)
-	if err != nil || id <= 0 {
+	number, err := strconv.ParseInt(arg, 10, 64)
+	if err != nil || number <= 0 {
 		return
 	}
-	gifts, err := d.gifts(ctx, id)
+	gifts, err := d.gifts(ctx, d.userID, number)
 	if err != nil {
 		log.Printf("find gift: %v", err)
 		d.send(ctx, b, "Не удалось загрузить подарок. Попробуй ещё раз.")
@@ -351,39 +397,65 @@ func (d *telegramDialog) askField(ctx context.Context, b *bot.Bot) {
 		prompt = "Укажи цену в рублях, например 2490 или 2490,50."
 		if d.gift.PriceKopecks != nil {
 			price := *d.gift.PriceKopecks
-			current = fmt.Sprintf("%d ₽", price/100)
+			current = strconv.FormatInt(price/100, 10)
 			if price%100 != 0 {
-				current = fmt.Sprintf("%d,%02d ₽", price/100, price%100)
+				current = fmt.Sprintf("%d,%02d", price/100, price%100)
 			}
 		}
 	case enterDescription:
 		prompt, current = "Введи описание.", d.gift.Description
 	case enterDetails:
 		prompt, current = "Пришли характеристики одним сообщением, по одной на строку. Например:\nЦвет: Чёрный\nИмпеданс: 32 Ом", string(d.gift.Details)
+		var details [][2]string
+		if json.Unmarshal(d.gift.Details, &details) == nil {
+			lines := make([]string, len(details))
+			for i, pair := range details {
+				lines[i] = pair[0] + ": " + pair[1]
+			}
+			current = strings.Join(lines, "\n")
+		}
 	case enterPhoto:
 		prompt = "Пришли изображение как фото."
 		if d.gift.Image != "" {
 			current = "Фото прикреплено."
 		}
 	}
-	var row []models.InlineKeyboardButton
-	switch {
-	case d.gift.ID != 0:
-		row = append(row, button("Оставить как есть", "skip"))
-		if current != "" && d.step >= enterURL {
-			row = append(row, button("Очистить", "clear"))
+	if d.gift.ID == 0 {
+		if d.step >= enterURL {
+			d.promptID = d.send(ctx, b, prompt, []models.InlineKeyboardButton{button("Пропустить", "skip")})
+			return
 		}
-		if current != "" {
-			prompt += "\n\nСейчас: " + shorten(current, 200)
-		}
-	case d.step >= enterURL:
-		row = append(row, button("Пропустить", "skip"))
-	}
-	if len(row) == 0 {
 		d.promptID = d.send(ctx, b, prompt)
-	} else {
-		d.promptID = d.send(ctx, b, prompt, row)
+		return
 	}
+
+	row := []models.InlineKeyboardButton{button("Оставить как есть", "skip")}
+	if current != "" && d.step >= enterURL {
+		row = append(row, button("Очистить", "clear"))
+	}
+	params := &bot.SendMessageParams{Text: prompt}
+	switch {
+	case current == "":
+	case d.step == enterPhoto:
+		params.Text += "\n\n" + current
+	default:
+		const messageLimit = 4096
+		prefix := prompt + "\n\nСейчас:\n"
+		value := []rune(current)
+		if utf8.RuneCountInString(prefix)+len(value) <= messageLimit {
+			params.Text = html.EscapeString(prefix) + "<code>" + html.EscapeString(current) + "</code>"
+			params.ParseMode = models.ParseModeHTML
+		} else {
+			for chunk := range slices.Chunk(value, messageLimit) {
+				d.sendMessage(ctx, b, &bot.SendMessageParams{
+					Text:      "<code>" + html.EscapeString(string(chunk)) + "</code>",
+					ParseMode: models.ParseModeHTML,
+				})
+			}
+			params.Text += "\n\nТекущее значение выше."
+		}
+	}
+	d.promptID = d.sendMessage(ctx, b, params, row)
 }
 
 func (d *telegramDialog) setField(value string) error {
@@ -442,7 +514,7 @@ func (d *telegramDialog) setField(value string) error {
 func (d *telegramDialog) finish(ctx context.Context, b *bot.Bot, photo string) {
 	g := d.gift
 	g.Image = photo
-	id, err := d.saveGift(ctx, g)
+	_, err := d.saveGift(ctx, d.userID, g)
 	if err != nil {
 		if photo != d.gift.Image {
 			d.removePhoto(photo)
@@ -460,7 +532,7 @@ func (d *telegramDialog) finish(ctx context.Context, b *bot.Bot, photo string) {
 		d.removePhoto(d.gift.Image)
 	}
 	d.reset(idle)
-	d.send(ctx, b, fmt.Sprintf("Подарок «%s» сохранён. ID %d.", g.Name, id))
+	d.send(ctx, b, fmt.Sprintf("Подарок «%s» сохранён.", g.Name))
 }
 
 func (w *wishlist) downloadPhoto(ctx context.Context, b *bot.Bot, fileID string) (string, error) {

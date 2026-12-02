@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"io/fs"
 	"log"
 	"net"
@@ -12,6 +14,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -19,10 +23,62 @@ import (
 //go:embed dist
 var static embed.FS
 
+var giftPage = template.Must(template.ParseFS(static, "dist/wishlist/gift.html"))
+
+func (w *wishlist) publicUser(rw http.ResponseWriter, r *http.Request) (int64, bool) {
+	slug := r.PathValue("username")
+	if slug == "" {
+		return ownerID, true
+	}
+	var id int64
+	err := w.db.QueryRowContext(r.Context(), `SELECT id FROM users WHERE username = ? OR fallback_slug = ?`, slug, slug).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(rw, r)
+		return 0, false
+	}
+	if err != nil {
+		log.Printf("look up wishlist: %v", err)
+		http.Error(rw, "Could not load wishlist", http.StatusInternalServerError)
+		return 0, false
+	}
+	return id, true
+}
+
 func (w *wishlist) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /wishlist/api/gifts", func(rw http.ResponseWriter, r *http.Request) {
-		gifts, err := w.gifts(r.Context(), 0)
+	dist, err := fs.Sub(static, "dist")
+	if err != nil {
+		panic(err)
+	}
+	files := http.FileServerFS(dist)
+	mux.Handle("GET /", files)
+
+	page := func(rw http.ResponseWriter, r *http.Request) {
+		username := r.PathValue("username")
+		if username == "gift.html" || r.URL.Query().Has("id") {
+			http.NotFound(rw, r)
+			return
+		}
+		if strings.Contains(username, ".") {
+			files.ServeHTTP(rw, r)
+			return
+		}
+		if _, ok := w.publicUser(rw, r); !ok {
+			return
+		}
+		http.ServeFileFS(rw, r, dist, "wishlist/index.html")
+	}
+	mux.HandleFunc("GET /wishlist/{$}", page)
+	mux.HandleFunc("GET /wishlist/{username}", page)
+	mux.HandleFunc("GET /wishlist/{username}/{$}", page)
+	mux.HandleFunc("GET /wishlist/gifts/{number}", w.serveGift)
+	mux.HandleFunc("GET /wishlist/{username}/gifts/{number}", w.serveGift)
+	list := func(rw http.ResponseWriter, r *http.Request) {
+		userID, ok := w.publicUser(rw, r)
+		if !ok {
+			return
+		}
+		gifts, err := w.gifts(r.Context(), userID, 0)
 		if err != nil {
 			log.Printf("list gifts: %v", err)
 			http.Error(rw, "Could not load wishlist", http.StatusInternalServerError)
@@ -33,7 +89,9 @@ func (w *wishlist) routes() http.Handler {
 		if err := json.NewEncoder(rw).Encode(gifts); err != nil {
 			log.Printf("send gifts: %v", err)
 		}
-	})
+	}
+	mux.HandleFunc("GET /wishlist/api/gifts", list)
+	mux.HandleFunc("GET /wishlist/{username}/api/gifts", list)
 	mux.HandleFunc("GET /wishlist/photos/{name}", func(rw http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
 		if !validPhotoName(name) {
@@ -54,12 +112,37 @@ func (w *wishlist) routes() http.Handler {
 		rw.Header().Set("X-Content-Type-Options", "nosniff")
 		http.ServeFile(rw, r, filepath.Join(w.photos, name))
 	})
-	dist, err := fs.Sub(static, "dist")
-	if err != nil {
-		panic(err)
-	}
-	mux.Handle("GET /", http.FileServerFS(dist))
 	return mux
+}
+
+func (w *wishlist) serveGift(rw http.ResponseWriter, r *http.Request) {
+	raw := r.PathValue("number")
+	number, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || number < 1 || strconv.FormatInt(number, 10) != raw {
+		http.NotFound(rw, r)
+		return
+	}
+	userID, ok := w.publicUser(rw, r)
+	if !ok {
+		return
+	}
+	gifts, err := w.gifts(r.Context(), userID, number)
+	if err != nil {
+		log.Printf("load gift: %v", err)
+		http.Error(rw, "Could not load gift", http.StatusInternalServerError)
+		return
+	}
+	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+	rw.Header().Set("Cache-Control", "no-store")
+	var item *gift
+	if len(gifts) == 0 {
+		rw.WriteHeader(http.StatusNotFound)
+	} else {
+		item = &gifts[0]
+	}
+	if err := giftPage.Execute(rw, item); err != nil {
+		log.Printf("render gift: %v", err)
+	}
 }
 
 func run() error {

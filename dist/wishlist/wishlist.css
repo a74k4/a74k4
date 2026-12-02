@@ -121,5 +121,12 @@ h1, h2 { letter-spacing: -.045em; }
 .missing { padding-block: 3rem; }
 @media (max-width: 44rem) {
   .header-inner { min-height: 4rem; }
+  .gift-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.75rem .75rem; }
+  .text-gifts { display: contents; }
+  .text-gifts .card + .card { border: 0; padding-top: 0; }
+  .card { overflow-wrap: anywhere; }
+  .card .media { width: 100%; max-height: none; aspect-ratio: 1; object-fit: contain; }
+  .card .media + .category { margin-top: .65rem; }
+  .card h2 { font-size: 1.125rem; }
   .gift-detail { grid-template-columns: 1fr; gap: 1.75rem; }
 }

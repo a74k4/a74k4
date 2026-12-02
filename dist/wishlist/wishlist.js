@@ -19,14 +19,14 @@ function fillGift(template, gift, detailView) {
   if (gift.image) {
     image.alt = detailView ? gift.name : "";
     image.addEventListener("error", () => image.remove(), { once: true });
-    image.src = "photos/" + encodeURIComponent(gift.image);
+    image.src = "/wishlist/photos/" + encodeURIComponent(gift.image);
   } else {
     image.remove();
   }
   return content;
 }
 
-function showCatalog(list, gifts) {
+function showCatalog(list, gifts, listPath) {
   const template = document.getElementById("card-template");
   const textGifts = list.querySelector(".text-gifts");
   const forms = { one: "подарок", few: "подарка", many: "подарков", other: "подарка" };
@@ -36,7 +36,7 @@ function showCatalog(list, gifts) {
   for (const gift of gifts) {
     const card = fillGift(template, gift, false);
     const link = card.querySelector("a");
-    link.href = "gift.html?id=" + encodeURIComponent(gift.id);
+    link.href = listPath + "/gifts/" + encodeURIComponent(gift.id);
     const price = link.querySelector(".gift-price")?.textContent;
     link.setAttribute("aria-label", price ? gift.name + ", " + price : gift.name);
     const image = link.querySelector("img");
@@ -49,9 +49,7 @@ function showCatalog(list, gifts) {
   }
 }
 
-function showDetail(container, gifts) {
-  const id = new URLSearchParams(location.search).get("id");
-  const gift = gifts.find(item => String(item.id) === id);
+function showDetail(container, gift) {
   if (!gift) {
     document.title = "Подарок не найден — A74K4";
     container.append(document.getElementById("missing-template").content.cloneNode(true));
@@ -90,18 +88,19 @@ function showDetail(container, gifts) {
 
 async function loadWishlist() {
   const status = document.getElementById("wishlist-status");
-  status.textContent = "Загрузка…";
   try {
-    const response = await fetch("api/gifts");
+    const catalog = document.getElementById("gifts");
+    if (!catalog) {
+      showDetail(document.getElementById("gift"), JSON.parse(document.getElementById("gift-data").textContent));
+      return;
+    }
+    status.textContent = "Загрузка…";
+    const listPath = location.pathname.replace(/\/$/, "");
+    const response = await fetch(listPath + "/api/gifts");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const gifts = await response.json();
-    const catalog = document.getElementById("gifts");
-    if (catalog) {
-      showCatalog(catalog, gifts);
-    } else {
-      showDetail(document.getElementById("gift"), gifts);
-    }
-    status.textContent = catalog && !gifts.length ? "Вишлист пока пуст." : "";
+    showCatalog(catalog, gifts, listPath);
+    status.textContent = gifts.length ? "" : "Вишлист пока пуст.";
   } catch {
     status.textContent = "Не удалось загрузить вишлист. Обнови страницу, чтобы попробовать снова.";
   }
